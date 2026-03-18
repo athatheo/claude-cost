@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""claude-cost: Live-updating total cost of Claude Code API usage.
+
+Watches ~/.claude/projects/ JSONL logs and displays a continuously updated
+cost summary line. Calculates cost from token counts using configurable
+per-model pricing.
+
+Usage:
+    claude-cost                    # costs since start of today (local time)
+    claude-cost --since today      # same
+    claude-cost --since 2025-03-01 # costs since March 1st
+    claude-cost --since month      # costs since start of this month
+    claude-cost --since all        # all time
+    claude-cost --no-watch         # print once and exit
+"""
+
+import argparse
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Pricing (per token, not per 1M tokens — converted below for readability)
+# ---------------------------------------------------------------------------
+# Default pricing is Anthropic public API as of early 2025.
+# Override with ~/.config/claude-cost/pricing.json
+#
+# Format of pricing.json — rates are per 1M tokens:
+# {
+#   "claude-opus-4-6": {
+#     "input": 15.0,
+#     "output": 75.0,
+#     "cache_creation": 18.75,
+#     "cache_read": 1.50
+#   },
+#   ...
+# }
+
+DEFAULT_PRICING_PER_1M = {
+    "claude-opus-4-6": {
+        "input": 15.0,
+        "output": 75.0,
+        "cache_creation": 18.75,
+        "cache_read": 1.50,
+    },
+    "claude-opus-4-5-20251101": {
+        "input": 15.0,
+        "output": 75.0,
+        "cache_creation": 18.75,
+        "cache_read": 1.50,
+    },
+    "claude-sonnet-4-6": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_creation": 3.75,
+        "cache_read": 0.30,
+    },
+    "claude-sonnet-4-5-20241022": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_creation": 3.75,
+        "cache_read": 0.30,
+    },
+    "claude-haiku-4-5-20251001": {
+        "input": 0.80,
+        "output": 4.0,
+        "cache_creation": 1.0,
+        "cache_read": 0.08,
+    },
+    "claude-opus-4-20250514": {
+        "input": 15.0,
+        "output": 75.0,
+        "cache_creation": 18.75,
+        "cache_read": 1.50,
+    },
+}
+
+# Color thresholds (USD). Override via pricing.json key "thresholds".
+DEFAULT_THRESHOLDS = {"green": 0, "yellow": 5.0, "red": 20.0}
+
+# ---------------------------------------------------------------------------
+# ANSI helpers
+# ---------------------------------------------------------------------------
+RESET = "\033[0m"
+BOLD = "\033[1m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+DIM = "\033[2m"
+
+
+def color_cost(amount, thresholds):
+    """Return ANSI color code based on cost thresholds."""
+    if amount >= thresholds["red"]:
+        return RED
+    if amount >= thresholds["yellow"]:
+        return YELLOW
+    return GREEN
+
+
+def fmt_tokens(n):
+    """Format token count: 1234567 -> '1.2M', 4500 -> '4.5K'."""
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def fmt_cost(amount):
+    """Format dollar amount."""
+    if amount >= 100:
+        return f"${amount:,.0f}"
+    if amount >= 10:
+        return f"${amount:.1f}"
+    return f"${amount:.2f}"
+
+
+# ---------------------------------------------------------------------------
+# Pricing loader
+# ---------------------------------------------------------------------------
+PRICING_PATH = Path.home() / ".config" / "claude-cost" / "pricing.json"
+
+
+def load_pricing():
+    """Load pricing config, merging user overrides with defaults."""
+    pricing = {
+        model: {k: v / 1_000_000 for k, v in rates.items()}
+        for model, rates in DEFAULT_PRICING_PER_1M.items()
+    }
+    thresholds = dict(DEFAULT_THRESHOLDS)
+
+    if PRICING_PATH.exists():
+        try:
+            with open(PRICING_PATH) as f:
+                user = json.load(f)
+            if "thresholds" in user:
+                thresholds.update(user.pop("thresholds"))
+            for model, rates in user.items():
+                pricing[model] = {k: v / 1_000_000 for k, v in rates.items()}
+        except (json.JSONDecodeError, OSError) as e:
+            print(f"Warning: failed to load {PRICING_PATH}: {e}", file=sys.stderr)
+
+    return pricing, thresholds
+
+
+# ---------------------------------------------------------------------------
+# Log parsing
+# ---------------------------------------------------------------------------
+LOGS_DIR = Path.home() / ".claude" / "projects"
+
+
+def find_all_jsonl():
+    """Find all JSONL log files under the projects directory."""
+    if not LOGS_DIR.exists():
+        return []
+    return sorted(LOGS_DIR.rglob("*.jsonl"))
+
+
+def parse_since(since_str):
+    """Parse --since argument into a UTC datetime."""
+    if since_str == "all":
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+    now = datetime.now()
+    local_tz = now.astimezone().tzinfo
+
+    if since_str == "today":
+        local_midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return local_midnight.astimezone(timezone.utc)
+
+    if since_str == "yesterday":
+        local_midnight = (now - timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return local_midnight.astimezone(timezone.utc)
+
+    if since_str == "month":
+        first_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        return first_of_month.astimezone(timezone.utc)
+
+    # Try parsing as date
+    try:
+        dt = datetime.strptime(since_str, "%Y-%m-%d")
+        dt = dt.replace(tzinfo=local_tz)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        pass
+
+    # Try parsing as datetime
+    try:
+        dt = datetime.fromisoformat(since_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=local_tz)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        print(f"Error: cannot parse --since '{since_str}'", file=sys.stderr)
+        sys.exit(1)
+
+
+def parse_timestamp(ts_str):
+    """Parse ISO 8601 timestamp from log entry."""
+    # Handle 'Z' suffix
+    if ts_str.endswith("Z"):
+        ts_str = ts_str[:-1] + "+00:00"
+    return datetime.fromisoformat(ts_str)
+
+
+def entry_cost(usage, pricing, model):
+    """Calculate cost of a single API response from its usage dict."""
+    rates = pricing.get(model)
+    if rates is None:
+        # Try prefix match (e.g., "claude-opus-4-6" matches "claude-opus-4-6-...")
+        for known_model in pricing:
+            if model.startswith(known_model) or known_model.startswith(model):
+                rates = pricing[known_model]
+                break
+    if rates is None:
+        return 0.0  # Unknown model — skip rather than crash
+
+    cost = 0.0
+    cost += usage.get("input_tokens", 0) * rates.get("input", 0)
+    cost += usage.get("output_tokens", 0) * rates.get("output", 0)
+    cost += usage.get("cache_creation_input_tokens", 0) * rates.get(
+        "cache_creation", 0
+    )
+    cost += usage.get("cache_read_input_tokens", 0) * rates.get("cache_read", 0)
+    return cost
+
+
+# ---------------------------------------------------------------------------
+# Accumulator — thread-safe cost tracking
+# ---------------------------------------------------------------------------
+class CostAccumulator:
+    def __init__(self, since, pricing, thresholds):
+        self.since = since
+        self.pricing = pricing
+        self.thresholds = thresholds
+        self.lock = threading.Lock()
+        # Deduplicate by message ID — only count the final streaming entry
+        self.seen_msgs = {}  # msg_id -> (cost, model, input_tokens, output_tokens)
+        # Per-model totals
+        self.model_costs = {}
+        self.total_input = 0
+        self.total_output = 0
+        self.total_cost = 0.0
+        # Track file read positions for incremental reading
+        self.file_positions = {}
+
+    def process_entry(self, entry):
+        """Process a single log entry. Returns True if totals changed."""
+        if entry.get("type") != "assistant":
+            return False
+        msg = entry.get("message")
+        if not msg or "usage" not in msg:
+            return False
+
+        # Only count final entries (stop_reason is set)
+        if msg.get("stop_reason") is None:
+            return False
+
+        # Filter by timestamp
+        ts_str = entry.get("timestamp")
+        if not ts_str:
+            return False
+        try:
+            ts = parse_timestamp(ts_str)
+        except (ValueError, TypeError):
+            return False
+        if ts < self.since:
+            return False
+
+        # Skip synthetic model entries
+        model = msg.get("model", "")
+        if model == "<synthetic>" or not model:
+            return False
+
+        msg_id = msg.get("id")
+        if not msg_id:
+            return False
+
+        usage = msg["usage"]
+        cost = entry_cost(usage, self.pricing, model)
+        input_tokens = usage.get("input_tokens", 0) + usage.get(
+            "cache_creation_input_tokens", 0
+        ) + usage.get("cache_read_input_tokens", 0)
+        output_tokens = usage.get("output_tokens", 0)
+
+        with self.lock:
+            if msg_id in self.seen_msgs:
+                return False  # Already counted
+            self.seen_msgs[msg_id] = True
+            # Normalize model name for display (strip date suffixes)
+            display_model = self._short_model(model)
+            self.model_costs[display_model] = (
+                self.model_costs.get(display_model, 0.0) + cost
+            )
+            self.total_input += input_tokens
+            self.total_output += output_tokens
+            self.total_cost += cost
+            return True
+
+    def _short_model(self, model):
+        """Shorten model name for display."""
+        if "opus-4-6" in model:
+            return "opus-4.6"
+        if "opus-4-5" in model or "opus-4-2" in model:
+            return "opus-4.5"
+        if "sonnet-4-6" in model:
+            return "sonnet-4.6"
+        if "sonnet-4-5" in model:
+            return "sonnet-4.5"
+        if "sonnet-3-5" in model or "sonnet-3.5" in model:
+            return "sonnet-3.5"
+        if "haiku-4-5" in model:
+            return "haiku-4.5"
+        if "haiku" in model:
+            return "haiku"
+        return model
+
+    def scan_file(self, filepath):
+        """Read new entries from a file (incremental)."""
+        filepath = str(filepath)
+        changed = False
+        try:
+            pos = self.file_positions.get(filepath, 0)
+            size = os.path.getsize(filepath)
+            if size <= pos:
+                # File was truncated/rotated — re-read from start
+                if size < pos:
+                    pos = 0
+                else:
+                    return False
+
+            with open(filepath, "r") as f:
+                f.seek(pos)
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                        if self.process_entry(entry):
+                            changed = True
+                    except json.JSONDecodeError:
+                        continue
+                self.file_positions[filepath] = f.tell()
+        except OSError:
+            pass
+        return changed
+
+    def scan_all(self):
+        """Full scan of all log files."""
+        changed = False
+        for fp in find_all_jsonl():
+            if self.scan_file(fp):
+                changed = True
+        return changed
+
+    def format_line(self):
+        """Format the single-line cost display."""
+        with self.lock:
+            c = color_cost(self.total_cost, self.thresholds)
+            parts = [f"{c}{BOLD}{fmt_cost(self.total_cost)}{RESET}"]
+            parts.append(
+                f"{DIM}{fmt_tokens(self.total_input)} in / "
+                f"{fmt_tokens(self.total_output)} out{RESET}"
+            )
+            if self.model_costs:
+                model_parts = []
+                # Sort by cost descending
+                for m, mc in sorted(
+                    self.model_costs.items(), key=lambda x: -x[1]
+                ):
+                    model_parts.append(f"{m}: {fmt_cost(mc)}")
+                parts.append(f"{DIM}{', '.join(model_parts)}{RESET}")
+
+            return " | ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# File watcher using watchdog
+# ---------------------------------------------------------------------------
+def watch_loop(acc):
+    """Watch for log file changes using watchdog and update display."""
+    from watchdog.observers import Observer
+    from watchdog.events import FileSystemEventHandler
+
+    class LogHandler(FileSystemEventHandler):
+        def on_modified(self, event):
+            if event.is_directory:
+                return
+            if event.src_path.endswith(".jsonl"):
+                if acc.scan_file(event.src_path):
+                    print_line(acc)
+
+        def on_created(self, event):
+            if event.is_directory:
+                return
+            if event.src_path.endswith(".jsonl"):
+                if acc.scan_file(event.src_path):
+                    print_line(acc)
+
+    observer = Observer()
+    watch_path = str(LOGS_DIR)
+    if not os.path.isdir(watch_path):
+        print(f"Warning: {watch_path} does not exist yet, waiting...", file=sys.stderr)
+        # Wait for the directory to appear
+        while not os.path.isdir(watch_path):
+            time.sleep(2)
+
+    observer.schedule(LogHandler(), watch_path, recursive=True)
+    observer.start()
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        observer.stop()
+    observer.join()
+
+
+def print_line(acc):
+    """Clear line and print updated cost summary."""
+    line = acc.format_line()
+    sys.stdout.write(f"\r\033[K{line}")
+    sys.stdout.flush()
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(
+        description="Live cost tracker for Claude Code API usage"
+    )
+    parser.add_argument(
+        "--since",
+        default="today",
+        help="Show costs since: 'today', 'yesterday', 'month', 'all', or YYYY-MM-DD (default: today)",
+    )
+    parser.add_argument(
+        "--no-watch",
+        action="store_true",
+        help="Print current totals and exit (no live updates)",
+    )
+    args = parser.parse_args()
+
+    since = parse_since(args.since)
+    pricing, thresholds = load_pricing()
+    acc = CostAccumulator(since, pricing, thresholds)
+
+    # Initial scan
+    acc.scan_all()
+    print_line(acc)
+
+    if args.no_watch:
+        print()  # newline after the status line
+        return
+
+    # Handle SIGINT gracefully
+    def handle_sigint(sig, frame):
+        print()  # newline after status line
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, handle_sigint)
+
+    # Start watching
+    print()  # newline so the first update overwrites correctly
+    watch_loop(acc)
+
+
+if __name__ == "__main__":
+    main()
